@@ -30,7 +30,7 @@ STUDENT_UPSTREAM_REQUESTS_PER_MINUTE = int(
   os.environ.get("STUDENT_UPSTREAM_REQUESTS_PER_MINUTE", "4")
 )
 FAILED_AUTH_PER_IP_PER_MINUTE = int(os.environ.get("FAILED_AUTH_PER_IP_PER_MINUTE", "30"))
-CACHE_SECONDS = int(os.environ.get("CACHE_SECONDS", "10"))
+CACHE_SECONDS = int(os.environ.get("CACHE_SECONDS", "60"))
 MAX_STALE_SECONDS = int(os.environ.get("MAX_STALE_SECONDS", "300"))
 STUDENT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 

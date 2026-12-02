@@ -84,4 +84,4 @@ The IoT route uses the alerts.in.ua v2 endpoint. See the [v2 IoT API docs](https
 - `429`: a request limit was reached. Wait, then try again. Too many requests for new regions also cause `429`.
 - `502` or `503`: an upstream service or proxy error occurred.
 
-The proxy allows 30 requests per student per minute. It caches data and limits requests to alerts.in.ua. Alert data can be delayed. Do not use it for safety-critical decisions.
+The proxy allows 30 requests per student per minute. It caches each response for up to 60 seconds and limits requests to alerts.in.ua. Alert data can be delayed. Do not use it for safety-critical decisions.

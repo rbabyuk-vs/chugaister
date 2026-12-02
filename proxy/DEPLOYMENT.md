@@ -74,7 +74,7 @@ gcloud run deploy alerts-proxy \
   --min 0 \
   --max 1 \
   --concurrency 8 \
-  --set-env-vars GCP_PROJECT_ID=YOUR_PROJECT_ID,STUDENT_SECRET_PREFIX=student-key-,CACHE_SECONDS=10,MAX_STALE_SECONDS=300,STUDENT_KEY_CACHE_SECONDS=60,STUDENT_REQUESTS_PER_MINUTE=30,UPSTREAM_REQUESTS_PER_MINUTE=8 \
+  --set-env-vars GCP_PROJECT_ID=YOUR_PROJECT_ID,STUDENT_SECRET_PREFIX=student-key-,CACHE_SECONDS=10,MAX_STALE_SECONDS=300,STUDENT_KEY_CACHE_SECONDS=60,STUDENT_REQUESTS_PER_MINUTE=30,UPSTREAM_REQUESTS_PER_MINUTE=8,STUDENT_UPSTREAM_REQUESTS_PER_MINUTE=4,FAILED_AUTH_PER_IP_PER_MINUTE=30 \
   --set-secrets ALERTS_API_TOKEN=alerts-api-token:1
 ```
 
@@ -92,6 +92,8 @@ curl -H 'Authorization: Bearer student-014.REPLACE_WITH_STUDENT_KEY' \
   https://YOUR_CLOUD_RUN_URL/v1/iot/active_air_raid_alerts/27.json
 ```
 
-The service allows 30 calls per student per minute, limits failed key checks to 30 per minute across the service, and makes no more than 8 upstream requests per minute. It caches successful alert data for 10 seconds. If the upstream service fails or the upstream limit is reached, it can return cached data for up to five minutes. A replaced or revoked student key can remain active in a running instance for up to one minute.
+The service allows 30 calls per student per minute. It limits failed key checks to 30 per minute for each client IP. A valid key that is in the cache always works, also from a limited IP. The service makes no more than 8 upstream requests per minute, and one student can cause no more than 4 of them. When a student reaches that limit, the service returns cached data or `429`.
+
+The proxy uses the last `X-Forwarded-For` entry as the client IP. Cloud Run adds this entry. A client cannot change it. It caches successful alert data for 10 seconds. If the upstream service fails or the upstream limit is reached, it can return cached data for up to five minutes. A replaced or revoked student key can remain active in a running instance for up to one minute.
 
 Alert data can be delayed or unavailable. Do not use this service for safety-critical decisions.

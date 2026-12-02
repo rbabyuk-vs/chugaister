@@ -26,13 +26,24 @@ STUDENT_SECRET_PREFIX = os.environ.get("STUDENT_SECRET_PREFIX", "student-key-")
 STUDENT_KEY_CACHE_SECONDS = int(os.environ.get("STUDENT_KEY_CACHE_SECONDS", "60"))
 STUDENT_REQUESTS_PER_MINUTE = int(os.environ.get("STUDENT_REQUESTS_PER_MINUTE", "30"))
 UPSTREAM_REQUESTS_PER_MINUTE = int(os.environ.get("UPSTREAM_REQUESTS_PER_MINUTE", "8"))
+STUDENT_UPSTREAM_REQUESTS_PER_MINUTE = int(
+  os.environ.get("STUDENT_UPSTREAM_REQUESTS_PER_MINUTE", "4")
+)
+FAILED_AUTH_PER_IP_PER_MINUTE = int(os.environ.get("FAILED_AUTH_PER_IP_PER_MINUTE", "30"))
 CACHE_SECONDS = int(os.environ.get("CACHE_SECONDS", "10"))
 MAX_STALE_SECONDS = int(os.environ.get("MAX_STALE_SECONDS", "300"))
 STUDENT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 
 app = Flask(__name__)
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
-secret_client = secretmanager.SecretManagerServiceClient()
+secret_client: secretmanager.SecretManagerServiceClient | None = None
+
+
+def _get_secret_client() -> secretmanager.SecretManagerServiceClient:
+  global secret_client
+  if secret_client is None:
+    secret_client = secretmanager.SecretManagerServiceClient()
+  return secret_client
 
 
 @dataclass
@@ -44,11 +55,23 @@ class AlertCache:
 
 _student_key_hashes: dict[str, tuple[str, float]] = {}
 _student_requests: dict[str, deque[float]] = defaultdict(deque)
-_failed_auth_requests: deque[float] = deque()
+_failed_auth_requests: OrderedDict[str, deque[float]] = OrderedDict()
 _upstream_requests: deque[float] = deque()
+_student_upstream_requests: dict[str, deque[float]] = defaultdict(deque)
 _alert_caches: OrderedDict[str, AlertCache] = OrderedDict()
 _state_lock = threading.RLock()
 MAX_CACHED_ENDPOINTS = 64
+MAX_TRACKED_CLIENTS = 10000
+MAX_CACHED_STUDENT_KEYS = 5000
+
+
+def _drop_old_calls(calls: deque[float], now: float) -> None:
+  while calls and now - calls[0] >= 60:
+    calls.popleft()
+
+
+def _retry_after(calls: deque[float], now: float) -> int:
+  return max(1, int(60 - (now - calls[0])))
 
 
 def _audit(student_id: str, route: str, status: int, cache: str = "none") -> None:
@@ -73,34 +96,60 @@ def _secret_name(student_id: str) -> str:
   )
 
 
-def _get_student_key_hash(student_id: str) -> str | None:
+def _cache_student_key_hash(student_id: str, key_hash: str, expires_at: float) -> None:
+  with _state_lock:
+    _student_key_hashes.pop(student_id, None)
+    _student_key_hashes[student_id] = (key_hash, expires_at)
+    if len(_student_key_hashes) > MAX_CACHED_STUDENT_KEYS:
+      now = time.monotonic()
+      for cached_id in [k for k, v in _student_key_hashes.items() if v[1] <= now]:
+        del _student_key_hashes[cached_id]
+    while len(_student_key_hashes) > MAX_CACHED_STUDENT_KEYS:
+      del _student_key_hashes[next(iter(_student_key_hashes))]
+
+
+def _get_student_key_hash(student_id: str, cache_only: bool = False) -> str | None:
   """Read a student's SHA-256 key hash, with a short per-instance cache."""
   now = time.monotonic()
   with _state_lock:
     cached = _student_key_hashes.get(student_id)
     if cached and cached[1] > now:
       return cached[0] or None
+  if cache_only:
+    return None
 
   try:
-    response = secret_client.access_secret_version(request={"name": _secret_name(student_id)})
+    response = _get_secret_client().access_secret_version(
+      request={"name": _secret_name(student_id)}
+    )
     key_hash = response.payload.data.decode("ascii").strip().lower()
   except Exception:
     # Do not log secret resource errors: they can reveal student IDs or project data.
-    with _state_lock:
-      _student_key_hashes[student_id] = ("", now + 15)
+    _cache_student_key_hash(student_id, "", now + 15)
     return None
 
   if not re.fullmatch(r"[0-9a-f]{64}", key_hash):
-    with _state_lock:
-      _student_key_hashes[student_id] = ("", now + 15)
+    _cache_student_key_hash(student_id, "", now + 15)
     return None
 
-  with _state_lock:
-    _student_key_hashes[student_id] = (key_hash, now + STUDENT_KEY_CACHE_SECONDS)
+  _cache_student_key_hash(student_id, key_hash, now + STUDENT_KEY_CACHE_SECONDS)
   return key_hash
 
 
-def _authenticate() -> str | None:
+def _client_ip() -> str:
+  """Return the client IP that Cloud Run added as the last X-Forwarded-For entry.
+
+  A client can put any value at the start of X-Forwarded-For, so only the last
+  entry is used.
+  """
+  forwarded = [part.strip() for part in request.headers.get("X-Forwarded-For", "").split(",")]
+  forwarded = [part for part in forwarded if part]
+  if forwarded:
+    return forwarded[-1]
+  return request.remote_addr or "unknown"
+
+
+def _authenticate(cache_only: bool = False) -> str | None:
   authorization = request.headers.get("Authorization", "")
   if not authorization.startswith("Bearer "):
     return None
@@ -110,7 +159,7 @@ def _authenticate() -> str | None:
   if not separator or not STUDENT_ID_PATTERN.fullmatch(student_id) or not student_key:
     return None
 
-  expected_hash = _get_student_key_hash(student_id)
+  expected_hash = _get_student_key_hash(student_id, cache_only=cache_only)
   if expected_hash is None:
     return None
 
@@ -122,7 +171,15 @@ def _authenticate() -> str | None:
 
 def _authenticated_student() -> tuple[str | None, Any | None]:
   now = time.monotonic()
-  limited, retry_after = _auth_rate_limited(now)
+  client_ip = _client_ip()
+  limited, retry_after = _auth_rate_limited(client_ip, now)
+
+  # A limited IP can still use a valid key that is in the cache. It cannot make
+  # new Secret Manager lookups.
+  student_id = _authenticate(cache_only=limited)
+  if student_id is not None:
+    return student_id, None
+
   if limited:
     _audit("unknown", request.path, 429)
     response = jsonify({"error": "Too many invalid keys. Retry soon."})
@@ -130,12 +187,9 @@ def _authenticated_student() -> tuple[str | None, Any | None]:
     response.headers["Retry-After"] = str(retry_after)
     return None, response
 
-  student_id = _authenticate()
-  if student_id is None:
-    _auth_rate_limited(now, record_failure=True)
-    _audit("unknown", request.path, 401)
-    return None, (jsonify({"error": "A valid student key is required."}), 401)
-  return student_id, None
+  _auth_rate_limited(client_ip, now, record_failure=True)
+  _audit("unknown", request.path, 401)
+  return None, (jsonify({"error": "A valid student key is required."}), 401)
 
 
 def _parse_region_uid(value: str) -> int | None:
@@ -148,23 +202,34 @@ def _parse_region_uid(value: str) -> int | None:
 def _student_rate_limited(student_id: str, now: float) -> tuple[bool, int]:
   with _state_lock:
     calls = _student_requests[student_id]
-    while calls and now - calls[0] >= 60:
-      calls.popleft()
+    _drop_old_calls(calls, now)
     if len(calls) >= STUDENT_REQUESTS_PER_MINUTE:
-      return True, max(1, int(60 - (now - calls[0])))
+      return True, _retry_after(calls, now)
     calls.append(now)
     return False, 0
 
 
-def _auth_rate_limited(now: float, record_failure: bool = False) -> tuple[bool, int]:
-  """Limit failed-key checks without limiting valid student requests."""
+def _auth_rate_limited(client_ip: str, now: float,
+                       record_failure: bool = False) -> tuple[bool, int]:
+  """Limit failed-key checks for each client IP."""
   with _state_lock:
-    while _failed_auth_requests and now - _failed_auth_requests[0] >= 60:
-      _failed_auth_requests.popleft()
-    if len(_failed_auth_requests) >= 30:
-      return True, max(1, int(60 - (now - _failed_auth_requests[0])))
+    calls = _failed_auth_requests.get(client_ip)
+    if calls is None:
+      if not record_failure:
+        return False, 0
+      calls = deque()
+      _failed_auth_requests[client_ip] = calls
+      while len(_failed_auth_requests) > MAX_TRACKED_CLIENTS:
+        _failed_auth_requests.popitem(last=False)
+
+    _drop_old_calls(calls, now)
+    if len(calls) >= FAILED_AUTH_PER_IP_PER_MINUTE:
+      return True, _retry_after(calls, now)
     if record_failure:
-      _failed_auth_requests.append(now)
+      calls.append(now)
+      _failed_auth_requests.move_to_end(client_ip)
+    elif not calls:
+      del _failed_auth_requests[client_ip]
     return False, 0
 
 
@@ -199,7 +264,7 @@ def _filter_alerts(response, oblast_uid: int):
   return filtered
 
 
-def _fetch_upstream(cache_key: str, upstream_url: str):
+def _fetch_upstream(cache_key: str, upstream_url: str, student_id: str):
   """Return cached data or make one rate-limited upstream request."""
   now = time.monotonic()
   with _state_lock:
@@ -208,8 +273,18 @@ def _fetch_upstream(cache_key: str, upstream_url: str):
       _alert_caches.move_to_end(cache_key)
       return _serve_cached(cache, "HIT"), "HIT"
 
-    while _upstream_requests and now - _upstream_requests[0] >= 60:
-      _upstream_requests.popleft()
+    _drop_old_calls(_upstream_requests, now)
+    student_calls = _student_upstream_requests[student_id]
+    _drop_old_calls(student_calls, now)
+
+    # One student must not use the full upstream budget of all students.
+    if len(student_calls) >= STUDENT_UPSTREAM_REQUESTS_PER_MINUTE:
+      if cache and now - cache.fetched_at <= MAX_STALE_SECONDS:
+        return _serve_cached(cache, "STALE"), "STALE"
+      response = jsonify({"error": "Student upstream request limit reached. Retry soon."})
+      response.status_code = 429
+      response.headers["Retry-After"] = str(_retry_after(student_calls, now))
+      return response, "none"
 
     if len(_upstream_requests) >= UPSTREAM_REQUESTS_PER_MINUTE:
       if cache and now - cache.fetched_at <= MAX_STALE_SECONDS:
@@ -220,6 +295,7 @@ def _fetch_upstream(cache_key: str, upstream_url: str):
       return response, "none"
 
     _upstream_requests.append(now)
+    student_calls.append(now)
     token = os.environ.get("ALERTS_API_TOKEN", "")
     if not token:
       logging.error("The alerts API token is not configured")
@@ -302,7 +378,7 @@ def active_alerts():
     response.headers["Retry-After"] = str(retry_after)
     return response
 
-  response, cache_status = _fetch_upstream("active", UPSTREAM_ACTIVE_URL)
+  response, cache_status = _fetch_upstream("active", UPSTREAM_ACTIVE_URL, student_id)
   response = _filter_alerts(response, oblast_uid)
   _audit(student_id, request.path, response.status_code, cache_status)
   return response
@@ -327,6 +403,6 @@ def iot_alert_status(uid: int):
     return response
 
   upstream_url = UPSTREAM_IOT_URL.format(uid=uid)
-  response, cache_status = _fetch_upstream(f"iot:{uid}", upstream_url)
+  response, cache_status = _fetch_upstream(f"iot:{uid}", upstream_url, student_id)
   _audit(student_id, request.path, response.status_code, cache_status)
   return response

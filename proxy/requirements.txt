@@ -1,0 +1,4 @@
+Flask>=3.0,<4
+google-cloud-secret-manager>=2.20,<3
+gunicorn>=22,<24
+requests>=2.31,<3
